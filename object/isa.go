@@ -38,6 +38,12 @@ const (
 	Jlt
 	Lea
 	Nop
+	// Short branch forms are image-only encodings produced by the linker's
+	// branch relaxation. They are appended after the long opcodes so every
+	// opcode byte used by existing objects and images keeps its meaning.
+	JmpShort
+	JzShort
+	JnzShort
 )
 
 type OperandKind uint8
@@ -46,6 +52,7 @@ const (
 	Reg OperandKind = iota
 	Immediate
 	Displacement
+	Disp8
 )
 
 type Instruction struct {
@@ -81,6 +88,9 @@ var instructions = [...]Instruction{
 	{Jlt, "jlt", []OperandKind{Displacement}},
 	{Lea, "lea", []OperandKind{Reg, Displacement}},
 	{Nop, "nop", nil},
+	{JmpShort, "jmps", []OperandKind{Disp8}},
+	{JzShort, "jzs", []OperandKind{Reg, Disp8}},
+	{JnzShort, "jnzs", []OperandKind{Reg, Disp8}},
 }
 
 func LookupInstruction(name string) (Instruction, bool) {
@@ -101,6 +111,8 @@ func operandSize(kind OperandKind) int {
 		return 8
 	case Displacement:
 		return 4
+	case Disp8:
+		return 1
 	}
 	return 0
 }
@@ -155,6 +167,8 @@ func DecodeInstruction(b []byte) (DecodedInstruction, error) {
 			out.Immediate = binary.LittleEndian.Uint64(b[position:])
 		case Displacement:
 			out.Displacement = int32(binary.LittleEndian.Uint32(b[position:]))
+		case Disp8:
+			out.Displacement = int32(int8(b[position]))
 		}
 		position += operandSize(operand)
 	}
@@ -175,7 +189,7 @@ func (i DecodedInstruction) String() string {
 			reg++
 		case Immediate:
 			args = append(args, fmt.Sprintf("%#x", i.Immediate))
-		case Displacement:
+		case Displacement, Disp8:
 			args = append(args, strconv.FormatInt(int64(i.Displacement), 10))
 		}
 	}

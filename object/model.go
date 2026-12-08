@@ -53,6 +53,10 @@ const (
 	Abs32 RelocKind = "abs32"
 	Abs64 RelocKind = "abs64"
 	PC32  RelocKind = "pc32"
+	// PC8 is an image-only effective encoding for a relaxed short branch:
+	// a signed one-byte displacement measured from the end of its field.
+	// Object files never carry this kind; source branch relocations are PC32.
+	PC8 RelocKind = "pc8"
 )
 
 func (k RelocKind) Width() uint32 {
@@ -61,6 +65,8 @@ func (k RelocKind) Width() uint32 {
 		return 4
 	case Abs64:
 		return 8
+	case PC8:
+		return 1
 	}
 	return 0
 }

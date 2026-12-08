@@ -36,9 +36,12 @@ func (i *Image) VerifyFixups() error {
 		}
 		offset := s.Data[f.Offset:]
 		var stored uint64
-		if width == 4 {
+		switch width {
+		case 1:
+			stored = uint64(offset[0])
+		case 4:
 			stored = uint64(binary.LittleEndian.Uint32(offset))
-		} else {
+		default:
 			stored = binary.LittleEndian.Uint64(offset)
 		}
 		if f.Encoded != calculated || stored != calculated {

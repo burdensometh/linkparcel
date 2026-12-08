@@ -84,19 +84,74 @@ func Build(plan *resolver.Plan, options Options) (*Result, error) {
 		Result:    &Result{Base: options.Base, End: options.Base},
 		bySection: make(map[SectionRef]int),
 	}
+	// The long layout is placed first: it validates section order, alignment,
+	// span and byte limits and supplies the stable placement identities.
 	if err := a.place(plan, options); err != nil {
 		return nil, err
 	}
+	branches, branchByReloc, err := discoverBranches(plan, a)
+	if err != nil {
+		return nil, err
+	}
+	short, geo, err := relaxBranches(plan, options, branches)
+	if err != nil {
+		return nil, err
+	}
+
+	patches := make(map[[2]int]Patch)
+	for pi := range a.Placements {
+		pl := &a.Placements[pi]
+		gs, gerr := geo.sectionFor(pl.Ref)
+		if gerr != nil {
+			return nil, gerr
+		}
+		pl.Address = gs.base
+		pl.Size = gs.size
+		if pl.Kind == object.BSS {
+			// BSS carries no payload and never contains branches.
+			pl.Data = nil
+			continue
+		}
+		data, eerr := emitPlacement(plan, pi, pl, gs, geo, branchByReloc, short, patches)
+		if eerr != nil {
+			return nil, eerr
+		}
+		pl.Data = data
+	}
+
 	for _, name := range plan.Globals() {
-		address, err := a.address(plan, plan.Definitions[name])
+		ref := plan.Definitions[name]
+		s := plan.Symbol(ref)
+		pi, ok := a.bySection[SectionRef{Unit: ref.Unit, Section: s.Section}]
+		if !ok {
+			return nil, fmt.Errorf("symbol %q lacks placed section", name)
+		}
+		gs, err := geo.sectionFor(SectionRef{Unit: ref.Unit, Section: s.Section})
 		if err != nil {
 			return nil, err
 		}
-		a.Globals = append(a.Globals, address)
+		finalOffset := gs.remap(s.Offset)
+		a.Globals = append(a.Globals, Address{
+			Name: name, Definition: ref, Placement: pi,
+			Address: gs.base + uint64(finalOffset), Offset: finalOffset,
+			Size: s.Size, Binding: s.Binding,
+		})
 	}
-	if err := a.apply(plan); err != nil {
-		return nil, err
+
+	// Emit patches in the source relocation order used by the original linker.
+	for ui, unit := range plan.Units {
+		for ri := range unit.Object.Relocations {
+			patch, ok := patches[[2]int{ui, ri}]
+			if !ok {
+				return nil, fmt.Errorf("internal: missing applied patch unit %d relocation %d", ui, ri)
+			}
+			if len(a.Patches) >= MaxAppliedRelocations {
+				return nil, fmt.Errorf("applied relocation limit exceeded")
+			}
+			a.Patches = append(a.Patches, patch)
+		}
 	}
+	a.End = geo.end
 	return a.Result, nil
 }
 
@@ -156,18 +211,4 @@ func (a *assignment) placeSection(ref SectionRef, section object.Section, maxSpa
 	})
 	a.End = end
 	return nil
-}
-
-func (a *assignment) address(plan *resolver.Plan, ref resolver.Ref) (Address, error) {
-	s := plan.Symbol(ref)
-	index, ok := a.bySection[SectionRef{Unit: ref.Unit, Section: s.Section}]
-	if !ok {
-		return Address{}, fmt.Errorf("symbol %q lacks placed section", s.Name)
-	}
-	p := a.Placements[index]
-	return Address{
-		Name: s.Name, Definition: ref, Placement: index,
-		Address: p.Address + uint64(s.Offset), Offset: s.Offset,
-		Size: s.Size, Binding: s.Binding,
-	}, nil
 }

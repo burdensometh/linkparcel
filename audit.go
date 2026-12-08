@@ -1,16 +1,10 @@
 package linkparcel
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
-	"math"
-	"math/bits"
-	"sort"
 
 	"linkparcel/image"
 	"linkparcel/layout"
-	"linkparcel/object"
 	"linkparcel/resolver"
 )
 
@@ -41,16 +35,14 @@ func (r *AuditReport) add(field, format string, args ...any) {
 }
 
 type auditContext struct {
-	image    *image.Image
-	plan     *resolver.Plan
-	report   *AuditReport
-	sections map[layout.SectionRef]int
-	fixups   map[[2]int]image.Fixup
+	image  *image.Image
+	plan   *resolver.Plan
+	report *AuditReport
 }
 
-// Audit checks an existing image against its inputs. It uses the resolver to
-// reproduce membership, then compares source bytes and addresses without
-// constructing another image through the layout and image writer.
+// Audit checks an existing image against its inputs. It reproduces resolution
+// and the relaxed layout (including branch shortening and final offsets) and
+// compares identities, geometry, exports, applied fixups and payload bytes.
 func Audit(i *image.Image, inputs []resolver.Input, options Options) (AuditReport, error) {
 	if err := i.Validate(); err != nil {
 		return AuditReport{}, err
@@ -64,19 +56,20 @@ func Audit(i *image.Image, inputs []resolver.Input, options Options) (AuditRepor
 		Units: len(i.Units), Segments: len(i.Segments), Exports: len(i.Exports),
 		Fixups: len(i.Fixups), Issues: make([]AuditIssue, 0),
 	}
-	a := &auditContext{
-		image: i, plan: p, report: &report,
-		sections: make(map[layout.SectionRef]int, len(i.Segments)),
-		fixups:   make(map[[2]int]image.Fixup, len(i.Fixups)),
-	}
+	a := &auditContext{image: i, plan: p, report: &report}
 	if i.EntrySymbol != entry {
 		report.add("entry", "image entry %q differs from requested %q", i.EntrySymbol, entry)
 	}
 	a.checkOrigins()
-	a.checkOrder(options.Layout)
-	a.indexRecords()
-	a.checkExports()
-	a.checkBytes()
+
+	expected, err := layout.Build(p, options.Layout)
+	if err != nil {
+		return AuditReport{}, fmt.Errorf("rebuild expected layout from inputs: %w", err)
+	}
+	a.checkLayout(expected)
+	a.checkExports(expected, entry)
+	a.checkFixups(expected)
+	a.checkBytes(expected)
 	return report, nil
 }
 
@@ -106,210 +99,122 @@ func (a *auditContext) checkOrigins() {
 		got := a.image.Extractions[j]
 		if got.Origin != expected.Origin || got.Unit != expected.Unit ||
 			got.Demand.Name != expected.Demand.Name || !refEqual(got.Demand.From, expected.Demand.From) {
-			a.report.add("extractions", "event %d disagrees with selection history", j)
+			a.report.add("extractions", "extraction event %d disagrees with selection history", j)
 		}
 	}
 }
 
-var auditKindOrder = []object.Kind{object.Code, object.ROData, object.Data, object.BSS}
-
-func (a *auditContext) checkOrder(o layout.Options) {
+func (a *auditContext) checkLayout(expected *layout.Result) {
 	got := a.image
-	if got.Base != o.Base {
-		a.report.add("base", "image uses %#x, requested %#x", got.Base, o.Base)
+	if got.Base != expected.Base {
+		a.report.add("base", "image base %#x differs from expected %#x", got.Base, expected.Base)
 	}
-	position := o.Base
-	index := 0
-	initialized := uint64(0)
-	for _, kind := range auditKindOrder {
-		alignBase, defined := o.KindBase[kind]
-		if defined && alignBase < position {
-			a.report.add("segments", "%s anchor precedes the expected cursor", kind)
-			return
+	if got.End != expected.End {
+		a.report.add("segments", "image end %#x differs from relaxed layout end %#x", got.End, expected.End)
+	}
+	if len(got.Segments) != len(expected.Placements) {
+		a.report.add("segments", "image has %d segments, expected %d", len(got.Segments), len(expected.Placements))
+	}
+	for k, want := range expected.Placements {
+		if k >= len(got.Segments) {
+			break
 		}
-		first := true
-		for u, unit := range a.plan.Units {
-			for s, source := range unit.Object.Sections {
-				if source.Kind != kind {
-					continue
-				}
-				if first && defined {
-					position = alignBase
-				}
-				first = false
-				align := uint64(source.Align)
-				padding := (align - position%align) % align
-				if padding > math.MaxUint64-position || math.MaxUint64-position-padding < uint64(source.Size) {
-					a.report.add("segments", "source-derived layout overflows at unit %d section %d", u, s)
-					return
-				}
-				position += padding
-				if index < len(got.Segments) {
-					a.checkPlacement(index, u, s, position, source)
-				}
-				position += uint64(source.Size)
-				initialized += uint64(len(source.Data))
-				index++
-			}
+		s := got.Segments[k]
+		if s.Unit != want.Ref.Unit || s.Section != want.Ref.Section ||
+			s.Name != want.Name || s.Kind != want.Kind || s.Align != want.Alignment ||
+			s.Address != want.Address || s.Size != want.Size || s.FileSize != uint32(len(want.Data)) {
+			a.report.add("segments", "segment %d differs from unit %d section %d %s at %#x (expected size %d file %d)",
+				k, want.Ref.Unit, want.Ref.Section, want.Name, want.Address, want.Size, len(want.Data))
 		}
 	}
-	if index != len(got.Segments) || position != got.End {
-		a.report.add("segments", "expected %d segments ending at %#x", index, position)
-	}
-	maxSpan, maxBytes := o.MaxSpan, o.MaxInitializedBytes
-	if maxSpan == 0 {
-		maxSpan = layout.DefaultMaxSpan
-	}
-	if maxBytes == 0 {
-		maxBytes = layout.DefaultMaxBytes
-	}
-	if position-o.Base > maxSpan || initialized > maxBytes {
-		a.report.add("limits", "source-derived placements exceed requested span or byte budget")
-	}
 }
 
-func (a *auditContext) checkPlacement(index, unit, section int, at uint64, s object.Section) {
-	got := a.image.Segments[index]
-	if got.Unit != unit || got.Section != section || got.Name != s.Name || got.Kind != s.Kind ||
-		got.Address != at || got.Size != s.Size || got.Align != s.Align {
-		a.report.add("segments", "segment %d differs from unit %d section %d %s at %#x", index, unit, section, s.Name, at)
-	}
-}
-
-func (a *auditContext) indexRecords() {
-	for n, s := range a.image.Segments {
-		a.sections[layout.SectionRef{Unit: s.Unit, Section: s.Section}] = n
-	}
-	for _, f := range a.image.Fixups {
-		a.fixups[[2]int{f.Segment, int(f.Offset)}] = f
-	}
-}
-
-func (a *auditContext) symbolAddress(ref resolver.Ref) (uint64, int, bool) {
-	s := a.plan.Symbol(ref)
-	n, ok := a.sections[layout.SectionRef{Unit: ref.Unit, Section: s.Section}]
-	if !ok {
-		return 0, 0, false
-	}
-	segment := a.image.Segments[n]
-	if uint64(s.Offset)+uint64(s.Size) > uint64(segment.Size) {
-		return 0, 0, false
-	}
-	return segment.Address + uint64(s.Offset), n, true
-}
-
-func (a *auditContext) checkExports() {
+func (a *auditContext) checkExports(expected *layout.Result, entry string) {
 	if len(a.plan.Definitions) != len(a.image.Exports) {
-		a.report.add("exports", "image count differs from selected global definitions")
+		a.report.add("exports", "image has %d exports, selected global definitions have %d",
+			len(a.image.Exports), len(a.plan.Definitions))
+	}
+	wantByName := make(map[string]layout.Address, len(expected.Globals))
+	for _, g := range expected.Globals {
+		wantByName[g.Name] = g
 	}
 	for _, name := range a.plan.Globals() {
-		ref := a.plan.Definitions[name]
-		address, index, placed := a.symbolAddress(ref)
+		want, ok := wantByName[name]
+		if !ok {
+			a.report.add("exports", "expected export %q missing from rebuilt layout", name)
+			continue
+		}
+		s := a.plan.Symbol(a.plan.Definitions[name])
 		actual, present := a.image.Export(name)
-		s := a.plan.Symbol(ref)
-		if !placed || !present || actual.Segment != index || actual.Address != address ||
-			actual.Size != s.Size || actual.Binding != s.Binding || actual.Offset != s.Offset {
-			a.report.add("exports", "export %q differs from selected definition", name)
+		if !present {
+			a.report.add("exports", "export %q missing from image", name)
+			continue
+		}
+		if actual.Segment != want.Placement || actual.Address != want.Address ||
+			actual.Offset != want.Offset || actual.Size != s.Size || actual.Binding != s.Binding {
+			a.report.add("exports", "export %q differs: image segment=%d addr=%#x offset=%#x size=%d binding=%s; "+
+				"expected segment=%d addr=%#x offset=%#x size=%d binding=%s",
+				name, actual.Segment, actual.Address, actual.Offset, actual.Size, actual.Binding,
+				want.Placement, want.Address, want.Offset, s.Size, s.Binding)
+		}
+		if name == entry && a.image.Entry != want.Address {
+			a.report.add("entry", "entry %q address %#x differs from final symbol address %#x",
+				name, a.image.Entry, want.Address)
 		}
 	}
 }
 
-func (a *auditContext) checkBytes() {
-	expectedCount := 0
-	for ui, u := range a.plan.Units {
-		bySection := make([][]object.Relocation, len(u.Object.Sections))
-		for _, r := range u.Object.Relocations {
-			bySection[r.Section] = append(bySection[r.Section], r)
-			expectedCount++
+func (a *auditContext) checkFixups(expected *layout.Result) {
+	if len(expected.Patches) != len(a.image.Fixups) {
+		a.report.add("fixups", "rebuilt layout applied %d fixups, image records %d",
+			len(expected.Patches), len(a.image.Fixups))
+	}
+	got := make(map[[2]int]image.Fixup, len(a.image.Fixups))
+	for _, f := range a.image.Fixups {
+		got[[2]int{f.Segment, int(f.Offset)}] = f
+	}
+	for _, want := range expected.Patches {
+		key := [2]int{want.Placement, int(want.Offset)}
+		f, found := got[key]
+		if !found {
+			a.report.add("fixups", "segment %d+%#x %s %q missing from image fixup table",
+				want.Placement, want.Offset, want.Kind, want.Name)
+			continue
 		}
-		for section, o := range u.Object.Sections {
-			index, found := a.sections[layout.SectionRef{Unit: ui, Section: section}]
-			if found {
-				a.checkSection(ui, index, o, bySection[section])
+		var target uint64
+		unbound := want.Target == nil
+		if want.Target != nil {
+			target = want.Address
+		}
+		if f.Kind != want.Kind || f.Name != want.Name || f.Target != target || f.Unbound != unbound ||
+			f.Addend != want.Addend || f.Place != want.Place || f.Encoded != want.Encoded ||
+			f.Segment != want.Placement || f.Offset != want.Offset {
+			a.report.add("fixups", "segment %d+%#x disagrees with rebuilt %s %q addend=%d: "+
+				"image {%s target=%#x unbound=%v place=%#x encoded=%#x}; expected {target=%#x unbound=%v place=%#x encoded=%#x}",
+				want.Placement, want.Offset, want.Kind, want.Name, want.Addend,
+				f.Kind, f.Target, f.Unbound, f.Place, f.Encoded,
+				target, unbound, want.Place, want.Encoded)
+		}
+	}
+}
+
+func (a *auditContext) checkBytes(expected *layout.Result) {
+	for k, want := range expected.Placements {
+		if k >= len(a.image.Segments) {
+			a.report.add("bytes", "segment %d payload missing from image", k)
+			continue
+		}
+		got := a.image.Segments[k].Data
+		if len(got) != len(want.Data) {
+			a.report.add("bytes", "segment %d source-linked byte count %d differs from image %d",
+				k, len(want.Data), len(got))
+			continue
+		}
+		for i := range want.Data {
+			if got[i] != want.Data[i] {
+				a.report.add("bytes", "segment %d payload differs at final offset %#x", k, i)
+				break
 			}
 		}
-	}
-	if expectedCount != len(a.image.Fixups) {
-		a.report.add("fixups", "expected %d source relocations, found %d", expectedCount, len(a.image.Fixups))
-	}
-}
-
-func (a *auditContext) checkSection(unit, index int, o object.Section, relocs []object.Relocation) {
-	linked := a.image.Segments[index]
-	if len(o.Data) != len(linked.Data) {
-		a.report.add("bytes", "segment %d source byte count differs", index)
-		return
-	}
-	sort.Slice(relocs, func(i, j int) bool { return relocs[i].Offset < relocs[j].Offset })
-	constantMismatch := false
-	pos := uint32(0)
-	for _, r := range relocs {
-		if !bytes.Equal(o.Data[pos:r.Offset], linked.Data[pos:r.Offset]) {
-			constantMismatch = true
-		}
-		a.checkFixup(unit, index, linked, r)
-		pos = r.Offset + r.Kind.Width()
-	}
-	if constantMismatch || !bytes.Equal(o.Data[pos:], linked.Data[pos:]) {
-		a.report.add("bytes", "segment %d differs from source outside relocation fields", index)
-	}
-}
-
-func (a *auditContext) checkFixup(unit, index int, segment image.Segment, r object.Relocation) {
-	ref := resolver.Ref{Unit: unit, Symbol: r.Symbol}
-	target, bound, err := a.plan.ResolveRef(ref)
-	name := a.plan.Symbol(ref).Name
-	if err != nil {
-		a.report.add("fixups", "segment %d field %#x: %v", index, r.Offset, err)
-		return
-	}
-	address := uint64(0)
-	if bound {
-		var placed bool
-		address, _, placed = a.symbolAddress(target)
-		if !placed {
-			a.report.add("fixups", "segment %d field %#x target %q is absent", index, r.Offset, name)
-			return
-		}
-	}
-	place := segment.Address + uint64(r.Offset)
-	stored := segment.Data[r.Offset:]
-	actual := uint64(binary.LittleEndian.Uint32(stored))
-	if r.Kind == object.Abs64 {
-		actual = binary.LittleEndian.Uint64(stored)
-	}
-	value, valid := auditValue(r.Kind, address, r.Addend, place)
-	fix, found := a.fixups[[2]int{index, int(r.Offset)}]
-	if !valid || !found || fix.Target != address || fix.Unbound == bound || fix.Name != name ||
-		fix.Kind != r.Kind || fix.Addend != r.Addend || fix.Place != place ||
-		fix.Encoded != value || actual != value {
-		a.report.add("fixups", "segment %d field %#x disagrees with source %s %q addend %d", index, r.Offset, r.Kind, name, r.Addend)
-	}
-}
-
-// Fixed-width two's-complement arithmetic holds the full intermediate
-// result, including positive unsigned addresses plus a negative addend.
-func auditValue(k object.RelocKind, target uint64, addend int64, place uint64) (uint64, bool) {
-	sign := uint64(0)
-	if addend < 0 {
-		sign = math.MaxUint64
-	}
-	lo, carry := bits.Add64(target, uint64(addend), 0)
-	hi, _ := bits.Add64(0, sign, carry)
-	switch k {
-	case object.Abs32:
-		return lo, hi == 0 && lo <= math.MaxUint32
-	case object.Abs64:
-		return lo, hi == 0
-	case object.PC32:
-		lo, borrow := bits.Sub64(lo, place, 0)
-		hi, _ := bits.Sub64(hi, 0, borrow)
-		lo, borrow = bits.Sub64(lo, 4, 0)
-		hi, _ = bits.Sub64(hi, 0, borrow)
-		positive := hi == 0 && lo <= math.MaxInt32
-		negative := hi == math.MaxUint64 && lo >= math.MaxUint64-math.MaxInt32
-		return uint64(uint32(lo)), positive || negative
-	default:
-		return 0, false
 	}
 }

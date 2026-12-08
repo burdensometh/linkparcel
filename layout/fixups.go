@@ -56,6 +56,19 @@ func Evaluate(kind object.RelocKind, target uint64, addend int64, place uint64) 
 				return uint64(uint32(v)), nil
 			}
 		}
+	case object.PC8:
+		// The one-byte field is the final operand of a relaxed short branch,
+		// so the displacement base is the address right after the field.
+		var end big.Int
+		end.SetUint64(place)
+		end.Add(&end, big.NewInt(1))
+		value.Sub(&value, &end)
+		if value.IsInt64() {
+			v := value.Int64()
+			if v >= -128 && v <= 127 {
+				return uint64(uint8(int8(v))), nil
+			}
+		}
 	default:
 		return 0, fmt.Errorf("unknown relocation %q", kind)
 	}
@@ -64,6 +77,11 @@ func Evaluate(kind object.RelocKind, target uint64, addend int64, place uint64) 
 
 func Put(dst []byte, kind object.RelocKind, encoded uint64) error {
 	switch kind {
+	case object.PC8:
+		if len(dst) < 1 || encoded > 0xff {
+			return fmt.Errorf("invalid 8-bit relocation destination or value")
+		}
+		dst[0] = byte(encoded)
 	case object.Abs32, object.PC32:
 		if len(dst) < 4 || encoded > 0xffffffff {
 			return fmt.Errorf("invalid 32-bit relocation destination or value")
@@ -78,54 +96,4 @@ func Put(dst []byte, kind object.RelocKind, encoded uint64) error {
 		return fmt.Errorf("unknown relocation %q", kind)
 	}
 	return nil
-}
-
-func (a *assignment) apply(plan *resolver.Plan) error {
-	for index, unit := range plan.Units {
-		for _, r := range unit.Object.Relocations {
-			if len(a.Patches) >= MaxAppliedRelocations {
-				return fmt.Errorf("applied relocation limit exceeded")
-			}
-			patch, err := a.buildPatch(plan, index, r)
-			if err != nil {
-				return fmt.Errorf("%s:%s+%#x against %q: %w",
-					unit.Origin.Label, unit.Object.Sections[r.Section].Name, r.Offset,
-					unit.Object.Symbols[r.Symbol].Name, err)
-			}
-			p := a.Placements[patch.Placement]
-			if err := Put(p.Data[r.Offset:], r.Kind, patch.Encoded); err != nil {
-				return err
-			}
-			a.Patches = append(a.Patches, patch)
-		}
-	}
-	return nil
-}
-
-func (a *assignment) buildPatch(plan *resolver.Plan, unit int, r object.Relocation) (Patch, error) {
-	ref := resolver.Ref{Unit: unit, Symbol: r.Symbol}
-	target, found, err := plan.ResolveRef(ref)
-	if err != nil {
-		return Patch{}, err
-	}
-	index := a.bySection[SectionRef{Unit: unit, Section: r.Section}]
-	p := a.Placements[index]
-	patch := Patch{
-		Placement: index, Offset: r.Offset, Kind: r.Kind, Name: plan.Symbol(ref).Name,
-		Addend: r.Addend, Place: p.Address + uint64(r.Offset),
-	}
-	if found {
-		address, err := a.address(plan, target)
-		if err != nil {
-			return Patch{}, err
-		}
-		patch.Target = &target
-		patch.Address = address.Address
-	}
-	encoded, err := Evaluate(patch.Kind, patch.Address, patch.Addend, patch.Place)
-	if err != nil {
-		return Patch{}, err
-	}
-	patch.Encoded = encoded
-	return patch, nil
 }

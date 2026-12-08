@@ -60,3 +60,17 @@ A reference can precede its label. Labels without binding directives are local. 
 | `push`, `pop` | One register, using the value stack |
 
 An instruction begins with a one-byte opcode. A register operand takes one byte. An immediate takes eight bytes and a displacement takes four bytes. Numeric displacements are measured from the next instruction. Arithmetic wraps modulo 2^64 and shift counts are masked to six bits.
+
+## Branch relaxation in images
+
+Objects always encode `jmp`, `jz` and `jnz` with the long form: the existing opcodes (`jmp` 15, `jz` 16, `jnz` 17), an optional register byte and a four-byte PC32 relocation field. When the linker produces an image, it may relax a relocation-backed branch to a short form that saves three bytes:
+
+| Opcode | Mnemonic | Encoding | Length |
+| --- | --- | --- | --- |
+| 26 | `jmps` | opcode, int8 displacement | 2 |
+| 27 | `jzs` | opcode, register, int8 displacement | 3 |
+| 28 | `jnzs` | opcode, register, int8 displacement | 3 |
+
+The short displacement is the signed distance from the **final end of the short instruction** (the byte after the one-byte displacement) to the **final target address**, including the relocation addend. It is used only when it fits `[-128, 127]`; otherwise the branch keeps its long encoding and the existing PC32 field is emitted at its final offset. Relaxation is iterated to a fixed point: shortening a branch removes three bytes and moves every later byte in its section (and, through section alignment, possibly later sections), which can bring other branches into short range; linking continues until no remaining long branch can be shortened into a legal final layout.
+
+All addresses are computed after relaxation: section placement and alignment use the final compacted section sizes, and labels, the entry, exports and every relocation (including non-branch PC32/ABS fields and long branches) use their final offsets and places. Each source relocation still yields exactly one manifest fixup: a relaxed branch is recorded with kind `pc8` (width one, value the encoded signed byte), while every other fixup keeps its original kind. The loader, interpreter and disassembler accept both long and short opcodes in the same image; images containing only the original opcodes remain valid and behave unchanged.

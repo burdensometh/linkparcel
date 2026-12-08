@@ -396,6 +396,12 @@ func (a *assembly) emitOperand(kind OperandKind, value string) error {
 			return a.append(binary.LittleEndian.AppendUint32(nil, uint32(n)))
 		}
 		return a.emitReference(PC32, value)
+	case Disp8:
+		n, err := strconv.ParseInt(value, 0, 8)
+		if err != nil {
+			return fmt.Errorf("short displacement requires a signed 8-bit integer")
+		}
+		return a.append([]byte{byte(int8(n))})
 	}
 	return fmt.Errorf("invalid operand kind")
 }

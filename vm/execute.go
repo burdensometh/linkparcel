@@ -89,13 +89,13 @@ func (m *Machine) execute(i object.DecodedInstruction, e *Event) error {
 			return err
 		}
 		e.Write = record
-	case object.Jmp:
+	case object.Jmp, object.JmpShort:
 		return m.branch(e, i.Displacement)
-	case object.Jz:
+	case object.Jz, object.JzShort:
 		if a == 0 {
 			return m.branch(e, i.Displacement)
 		}
-	case object.Jnz:
+	case object.Jnz, object.JnzShort:
 		if a != 0 {
 			return m.branch(e, i.Displacement)
 		}
