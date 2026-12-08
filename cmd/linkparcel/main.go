@@ -21,6 +21,8 @@ var commands = []command{
 	{"pack", "pack objects into an indexed LPA1 archive", pack},
 	{"extract", "extract and verify one archive member", extract},
 	{"link", "resolve inputs and write an LPI1 image", link},
+	{"rebase", "write an image relocated to another base", rebaseCmd},
+	{"relocate", "alias for rebase", rebaseCmd},
 	{"inspect", "inspect an object, archive or image", inspect},
 	{"verify", "verify the stored structure and payload", verify},
 	{"audit", "compare an image with its original link inputs", audit},

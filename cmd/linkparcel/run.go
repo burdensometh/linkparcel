@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -29,15 +30,24 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string) error {
 	var machine vm.Options
 	var runOptions vm.RunOptions
 	var registers, watches, breaks list
+	var baseFlag, loadBaseFlag, rebaseBaseFlag, rebaseFlag uint64
 	fs.StringVar(&machine.EntrySymbol, "entry", "", "optional image export to execute")
 	fs.Uint64Var(&machine.MaxMemoryBytes, "memory", vm.DefaultMemoryBytes, "maximum loaded bytes")
 	fs.IntVar(&machine.MaxStackDepth, "stack", vm.DefaultStackDepth, "maximum entries per stack")
 	fs.Uint64Var(&runOptions.Budget, "steps", vm.DefaultRunBudget, "instruction budget")
 	fs.IntVar(&runOptions.TraceLimit, "trace", 0, "trace event limit")
+	fs.Uint64Var(&baseFlag, "base", 0, "load a rebased image at this base address")
+	fs.Uint64Var(&loadBaseFlag, "load-base", 0, "alias for --base")
+	fs.Uint64Var(&rebaseBaseFlag, "rebase-base", 0, "alias for --base")
+	fs.Uint64Var(&rebaseFlag, "rebase", 0, "alias for --base")
 	fs.Var(&registers, "reg", "initial rN=value (repeatable)")
 	fs.Var(&watches, "read", "read symbol:length or address:length at stop (repeatable)")
 	fs.Var(&breaks, "break", "stop before symbol or address (repeatable)")
 	if err := positional(fs, args, 1, 1, "linkparcel run [options] program.lpi"); err != nil {
+		return err
+	}
+	base, err := resolveRebaseBase(baseFlag, loadBaseFlag, rebaseBaseFlag, rebaseFlag)
+	if err != nil {
 		return err
 	}
 	i, err := linkparcel.ReadImage(fs.Arg(0))
@@ -50,6 +60,15 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string) error {
 			return err
 		}
 		machine.Registers[reg] = value
+	}
+	// Rebase before resolving symbol-based breakpoints and observations so
+	// they name addresses in the loaded placement. Rebase returns a private
+	// copy and rejects out-of-range fields before any machine exists.
+	if base != 0 {
+		i, err = linkparcel.Rebase(i, base)
+		if err != nil {
+			return err
+		}
 	}
 	for _, spec := range breaks {
 		address, err := symbolOrAddress(i, spec)
@@ -127,4 +146,21 @@ func symbolOrAddress(i *image.Image, spec string) (uint64, error) {
 		return 0, fmt.Errorf("unknown image symbol or address %q", spec)
 	}
 	return addr, nil
+}
+
+// resolveRebaseBase accepts the primary --base flag and its aliases. Zero
+// means "keep the image's linked addresses"; conflicting nonzero values are
+// a usage error.
+func resolveRebaseBase(values ...uint64) (uint64, error) {
+	base := uint64(0)
+	for _, value := range values {
+		if value == 0 {
+			continue
+		}
+		if base != 0 && base != value {
+			return 0, errors.New("conflicting rebase base options")
+		}
+		base = value
+	}
+	return base, nil
 }

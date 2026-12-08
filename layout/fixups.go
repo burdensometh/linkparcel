@@ -19,6 +19,14 @@ type Patch struct {
 	Addend    int64
 	Place     uint64
 	Encoded   uint64
+	// TargetPlacement and TargetOffset identify the exact selected definition
+	// of the symbol this field references. TargetPlacement is -1 for an
+	// unresolved weak reference, whose address stays zero under rebasing.
+	// Identity rather than the old numeric target address keeps distinct
+	// definitions that happened to share an original address separate after
+	// the image is moved.
+	TargetPlacement int
+	TargetOffset    uint32
 }
 
 type RangeError struct {
@@ -112,7 +120,7 @@ func (a *assignment) buildPatch(plan *resolver.Plan, unit int, r object.Relocati
 	p := a.Placements[index]
 	patch := Patch{
 		Placement: index, Offset: r.Offset, Kind: r.Kind, Name: plan.Symbol(ref).Name,
-		Addend: r.Addend, Place: p.Address + uint64(r.Offset),
+		Addend: r.Addend, Place: p.Address + uint64(r.Offset), TargetPlacement: -1,
 	}
 	if found {
 		address, err := a.address(plan, target)
@@ -121,6 +129,8 @@ func (a *assignment) buildPatch(plan *resolver.Plan, unit int, r object.Relocati
 		}
 		patch.Target = &target
 		patch.Address = address.Address
+		patch.TargetPlacement = address.Placement
+		patch.TargetOffset = address.Offset
 	}
 	encoded, err := Evaluate(patch.Kind, patch.Address, patch.Addend, patch.Place)
 	if err != nil {

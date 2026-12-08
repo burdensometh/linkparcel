@@ -21,6 +21,39 @@ type Options struct {
 	MaxStackDepth  int
 	EntrySymbol    string
 	Registers      [object.RegisterCount]uint64
+	// Base requests load-time rebasing of an image that carries rebase
+	// information. Zero means the image runs at its linked addresses. A
+	// nonzero Base is the new placement base; section alignment is reapplied
+	// and every entry, export and relocation field is recomputed before the
+	// machine is created. The decoded image is never modified.
+	Base uint64
+	// LoadBase and RebaseBase are alternative names for Base used by callers
+	// that prefer the explicit load/rebase wording.
+	LoadBase   uint64
+	RebaseBase uint64
+}
+
+// rebaseBase resolves the requested placement base from the equivalent option
+// fields. Zero means no rebasing; conflicting nonzero values are an error.
+func (o Options) rebaseBase() (uint64, error) {
+	base := o.Base
+	for _, value := range []uint64{o.LoadBase, o.RebaseBase} {
+		if value == 0 {
+			continue
+		}
+		if base != 0 && base != value {
+			return 0, fmt.Errorf("conflicting rebase base options")
+		}
+		base = value
+	}
+	return base, nil
+}
+
+// LoadAt loads i as if it had been rebased to base. It is a convenience for
+// callers that want the load-time rebase without constructing Options.
+func LoadAt(i *image.Image, options Options, base uint64) (*Machine, error) {
+	options.Base = base
+	return Load(i, options)
 }
 
 type State struct {
@@ -73,6 +106,17 @@ type Machine struct {
 func Load(i *image.Image, options Options) (*Machine, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
+	}
+	base, err := options.rebaseBase()
+	if err != nil {
+		return nil, err
+	}
+	if base != 0 {
+		rebased, err := image.Rebase(i, base)
+		if err != nil {
+			return nil, err
+		}
+		i = rebased
 	}
 	entry := i.Entry
 	if options.EntrySymbol != "" {

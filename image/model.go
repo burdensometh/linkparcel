@@ -46,7 +46,30 @@ type Fixup struct {
 	Addend  int64            `json:"addend"`
 	Place   uint64           `json:"place"`
 	Encoded uint64           `json:"encoded"`
+	// TargetSegment and TargetOffset name the exact defining segment and
+	// symbol offset of the referenced definition. They make load-time rebasing
+	// identity-preserving when several definitions originally shared an
+	// address. TargetSegment is -1 for an unresolved weak reference.
+	TargetSegment int    `json:"target_segment,omitempty"`
+	TargetOffset  uint32 `json:"target_offset,omitempty"`
 }
+
+// RebaseRecord is the load-time rebase information carried by a linked image.
+// Each record describes one relocatable field and the exact definition it
+// refers to, so a loader can recompute the field after moving the image to
+// another base while honoring every section alignment.
+type RebaseRecord struct {
+	Segment       int              `json:"segment"`
+	Offset        uint32           `json:"offset"`
+	Kind          object.RelocKind `json:"kind"`
+	Addend        int64            `json:"addend"`
+	TargetSegment int              `json:"target_segment"`
+	TargetOffset  uint32           `json:"target_offset"`
+}
+
+// RebaseInfo and RebaseEntry are aliases for the rebase record type.
+type RebaseInfo = RebaseRecord
+type RebaseEntry = RebaseRecord
 
 type Manifest struct {
 	Base        uint64                `json:"base"`
@@ -58,6 +81,7 @@ type Manifest struct {
 	Segments    []Segment             `json:"segments"`
 	Exports     []Export              `json:"exports"`
 	Fixups      []Fixup               `json:"fixups,omitempty"`
+	Rebase      []RebaseRecord        `json:"rebase,omitempty"`
 }
 
 type Image struct {
@@ -101,6 +125,15 @@ func FromLink(plan *resolver.Plan, l *layout.Result, entry string) (*Image, erro
 			Segment: p.Placement, Offset: p.Offset, Kind: p.Kind, Name: p.Name,
 			Target: p.Address, Unbound: p.Target == nil, Addend: p.Addend,
 			Place: p.Place, Encoded: p.Encoded,
+			TargetSegment: p.TargetPlacement, TargetOffset: p.TargetOffset,
+		})
+		out.Rebase = append(out.Rebase, RebaseRecord{
+			Segment:       p.Placement,
+			Offset:        p.Offset,
+			Kind:          p.Kind,
+			Addend:        p.Addend,
+			TargetSegment: p.TargetPlacement,
+			TargetOffset:  p.TargetOffset,
 		})
 	}
 	if err := out.Validate(); err != nil {
@@ -127,7 +160,38 @@ func (i *Image) Validate() error {
 	if err := i.validateExports(); err != nil {
 		return err
 	}
+	if err := i.validateRebase(); err != nil {
+		return err
+	}
 	return i.VerifyFixups()
+}
+
+func (i *Image) validateRebase() error {
+	for n, r := range i.Rebase {
+		width := r.Kind.Width()
+		if r.Segment < 0 || r.Segment >= len(i.Segments) || width == 0 {
+			return fmt.Errorf("rebase record %d has invalid field segment or kind", n)
+		}
+		s := i.Segments[r.Segment]
+		if uint64(r.Offset)+uint64(width) > uint64(len(s.Data)) {
+			return fmt.Errorf("rebase record %d field lies outside segment %d payload", n, r.Segment)
+		}
+		switch {
+		case r.TargetSegment == -1:
+			if r.TargetOffset != 0 {
+				return fmt.Errorf("rebase record %d unresolved weak target has nonzero offset", n)
+			}
+		case r.TargetSegment < -1 || r.TargetSegment >= len(i.Segments):
+			return fmt.Errorf("rebase record %d has invalid target segment %d", n, r.TargetSegment)
+		default:
+			ts := i.Segments[r.TargetSegment]
+			if uint64(r.TargetOffset) > uint64(ts.Size) {
+				return fmt.Errorf("rebase record %d target offset %#x exceeds segment %d size %d",
+					n, r.TargetOffset, r.TargetSegment, ts.Size)
+			}
+		}
+	}
+	return nil
 }
 
 func (i *Image) validateOrigins() error {

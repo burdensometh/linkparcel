@@ -174,6 +174,14 @@ func ReadImage(path string) (*image.Image, error) {
 	return i, nil
 }
 
+// Rebase returns a copy of the image placed at base, reapplying the original
+// section alignment rules and recomputing entry, exports and all absolute and
+// PC-relative fields. The input image is not modified; a field that cannot be
+// encoded at the new addresses causes an error before any execution.
+func Rebase(i *image.Image, base uint64) (*image.Image, error) {
+	return image.Rebase(i, base)
+}
+
 func WriteFile(path string, write func(io.Writer) error) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("output path required")
