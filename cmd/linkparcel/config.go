@@ -63,6 +63,11 @@ func (s *sharedFlags) bind(fs *flag.FlagSet) {
 	fs.Uint64Var(&s.options.Layout.MaxInitializedBytes, "max-bytes", layout.DefaultMaxBytes, "maximum initialized bytes")
 	fs.Var(&s.roots, "require", "keep a required definition (repeatable)")
 	fs.Var(&s.anchors, "anchor", "kind=address placement anchor (repeatable)")
+	pruneUsage := "prune sections unreachable from the entry and -require roots"
+	fs.BoolVar(&s.options.Prune, "gc-sections", false, pruneUsage)
+	fs.BoolVar(&s.options.Prune, "prune", false, "alias for -gc-sections")
+	fs.BoolVar(&s.options.Prune, "prune-sections", false, "alias for -gc-sections")
+	fs.BoolVar(&s.options.Prune, "section-gc", false, "alias for -gc-sections")
 }
 
 func (s *sharedFlags) finish() (linkparcel.Options, error) {

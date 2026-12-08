@@ -45,11 +45,32 @@ type Extraction struct {
 	Unit   int    `json:"unit"`
 }
 
+// SectionRef identifies one section of one selected unit. The same identity
+// is used by the layout and audit packages.
+type SectionRef struct {
+	Unit    int `json:"unit"`
+	Section int `json:"section"`
+}
+
+// ResolveOptions controls symbol resolution and archive selection.
+type ResolveOptions struct {
+	// Prune enables section-level liveness analysis. Roots are the entry
+	// symbol and every explicitly required export; relocations in live
+	// sections recursively keep the sections defining their targets and the
+	// archive members needed to satisfy strong demands. When false every
+	// section of every selected unit is retained, preserving the legacy
+	// whole-unit link behavior.
+	Prune bool
+}
+
 type Plan struct {
 	Units       []Unit
 	Definitions map[string]Ref
 	Extraction  []Extraction
 	Roots       []string
+	// Live is the set of retained sections when pruning is enabled. A nil
+	// map means all sections are live (pruning disabled).
+	Live map[SectionRef]bool `json:"-"`
 }
 
 type Conflict struct {
@@ -86,7 +107,26 @@ type memberKey struct {
 	index int
 }
 
-func Resolve(inputs []Input, roots []string) (*Plan, error) {
+// Resolve performs resolution and archive closure. With no extra argument it
+// uses the legacy whole-unit behavior: every section of every explicit object
+// is active and every strong undefined demand is closed. A trailing
+// prune=true enables section-level liveness analysis (see ResolveOptions).
+// The variadic form keeps callers written against either spelling working.
+func Resolve(inputs []Input, roots []string, prune ...bool) (*Plan, error) {
+	options := ResolveOptions{}
+	if len(prune) > 0 {
+		options.Prune = prune[0]
+	}
+	return ResolveWithOptions(inputs, roots, options)
+}
+
+// ResolvePruned resolves inputs with section-level pruning enabled. It is a
+// convenience wrapper around ResolveWithOptions.
+func ResolvePruned(inputs []Input, roots []string) (*Plan, error) {
+	return ResolveWithOptions(inputs, roots, ResolveOptions{Prune: true})
+}
+
+func ResolveWithOptions(inputs []Input, roots []string, options ResolveOptions) (*Plan, error) {
 	if len(inputs) == 0 || len(inputs) > MaxUnits {
 		return nil, errors.New("expected between 1 and 4096 link inputs")
 	}
@@ -94,6 +134,9 @@ func Resolve(inputs []Input, roots []string) (*Plan, error) {
 		Plan:         Plan{Definitions: make(map[string]Ref), Roots: append([]string(nil), roots...)},
 		demandByName: make(map[string]bool),
 		extracted:    make(map[memberKey]bool),
+	}
+	if options.Prune {
+		s.Plan.Live = make(map[SectionRef]bool)
 	}
 	for _, root := range roots {
 		if err := object.CheckName(root); err != nil {
@@ -118,11 +161,20 @@ func Resolve(inputs []Input, roots []string) (*Plan, error) {
 			return nil, err
 		}
 	}
-	if err := s.close(inputs); err != nil {
-		return nil, err
-	}
-	if missing := s.missing(); len(missing) > 0 {
-		return nil, &Unresolved{Demands: missing}
+	if options.Prune {
+		if err := s.closePruned(inputs); err != nil {
+			return nil, err
+		}
+		if missing := s.liveMissing(); len(missing) > 0 {
+			return nil, &Unresolved{Demands: missing}
+		}
+	} else {
+		if err := s.close(inputs); err != nil {
+			return nil, err
+		}
+		if missing := s.missing(); len(missing) > 0 {
+			return nil, &Unresolved{Demands: missing}
+		}
 	}
 	return &s.Plan, nil
 }
@@ -186,14 +238,15 @@ type selection struct {
 	demand Demand
 }
 
-func (s *solver) selectMember(inputs []Input) (selection, bool) {
-	// Archive order wins over demand order. A new object can introduce an
-	// earlier-library demand, so each successful step restarts the search.
+// selectFrom applies the fixed search order: archives in input order, active
+// demands in the supplied discovery order and member indexes in archive order.
+// A satisfied name and an already extracted member are skipped.
+func (s *solver) selectFrom(inputs []Input, demands []Demand) (selection, bool) {
 	for i, input := range inputs {
 		if input.Archive == nil {
 			continue
 		}
-		for _, d := range s.demands {
+		for _, d := range demands {
 			if _, bound := s.Definitions[d.Name]; bound {
 				continue
 			}
@@ -208,34 +261,163 @@ func (s *solver) selectMember(inputs []Input) (selection, bool) {
 	return selection{}, false
 }
 
+func (s *solver) selectMember(inputs []Input) (selection, bool) {
+	return s.selectFrom(inputs, s.demands)
+}
+
+// extractSelected pulls one archive member into the unit set and records the
+// extraction event. Member extraction is whole-unit; section liveness is
+// decided afterwards by liveness analysis.
+func (s *solver) extractSelected(inputs []Input, selected selection) error {
+	input := inputs[selected.input]
+	member, _ := input.Archive.Member(selected.index)
+	label := input.Label
+	if label == "" {
+		label = input.Archive.Name()
+	}
+	origin := Origin{
+		Input: selected.input, Member: selected.index,
+		Label: fmt.Sprintf("%s(%s)", label, member.Name),
+	}
+	o, err := input.Archive.Extract(selected.index)
+	if err != nil {
+		return err
+	}
+	if err := s.add(Unit{Object: o, Origin: origin}); err != nil {
+		return err
+	}
+	s.extracted[selected.memberKey] = true
+	s.Extraction = append(s.Extraction, Extraction{
+		Origin: origin, Demand: selected.demand, Unit: len(s.Units) - 1,
+	})
+	return nil
+}
+
 func (s *solver) close(inputs []Input) error {
 	for {
 		selected, found := s.selectMember(inputs)
 		if !found {
 			return nil
 		}
-		input := inputs[selected.input]
-		member, _ := input.Archive.Member(selected.index)
-		label := input.Label
-		if label == "" {
-			label = input.Archive.Name()
-		}
-		origin := Origin{
-			Input: selected.input, Member: selected.index,
-			Label: fmt.Sprintf("%s(%s)", label, member.Name),
-		}
-		o, err := input.Archive.Extract(selected.index)
-		if err != nil {
+		if err := s.extractSelected(inputs, selected); err != nil {
 			return err
 		}
-		if err := s.add(Unit{Object: o, Origin: origin}); err != nil {
-			return err
-		}
-		s.extracted[selected.memberKey] = true
-		s.Extraction = append(s.Extraction, Extraction{
-			Origin: origin, Demand: selected.demand, Unit: len(s.Units) - 1,
-		})
 	}
+}
+
+// liveness computes the fixed point of reachable sections over the currently
+// selected units. Roots are the entry and explicitly required symbol names;
+// every relocation in a live section reaches the defining section of the
+// symbol it references (following the same strong/weak winner selection as
+// ResolveRef). An unresolved strong symbol has no section to reach yet; the
+// extraction loop turns it into an archive demand. An unresolved weak symbol
+// is intentionally inert.
+func (s *solver) liveness() map[SectionRef]bool {
+	live := make(map[SectionRef]bool)
+	var queue []SectionRef
+	mark := func(ref SectionRef) {
+		if !live[ref] {
+			live[ref] = true
+			queue = append(queue, ref)
+		}
+	}
+	for _, root := range s.Plan.Roots {
+		if target, ok := s.Definitions[root]; ok {
+			s.markDefinition(target, mark)
+		}
+	}
+	for len(queue) > 0 {
+		ref := queue[0]
+		queue = queue[1:]
+		unit := s.Units[ref.Unit]
+		for _, r := range unit.Object.Relocations {
+			if r.Section != ref.Section {
+				continue
+			}
+			sym := unit.Object.Symbols[r.Symbol]
+			if sym.Binding == object.Local {
+				if sym.Defined() {
+					mark(SectionRef{Unit: ref.Unit, Section: sym.Section})
+				}
+				continue
+			}
+			if target, ok := s.Definitions[sym.Name]; ok {
+				s.markDefinition(target, mark)
+			}
+		}
+	}
+	return live
+}
+
+func (s *solver) markDefinition(ref Ref, mark func(SectionRef)) {
+	if ref.Unit < 0 || ref.Unit >= len(s.Units) {
+		return
+	}
+	sym := s.Units[ref.Unit].Object.Symbols[ref.Symbol]
+	if sym.Defined() {
+		mark(SectionRef{Unit: ref.Unit, Section: sym.Section})
+	}
+}
+
+// activeDemands returns the ordered, de-duplicated strong demands that originate
+// from roots or from relocations inside live sections. Order matches the
+// legacy discovery order: roots first, then units in selection order and
+// relocations in table order.
+func (s *solver) activeDemands(live map[SectionRef]bool) []Demand {
+	var demands []Demand
+	seen := make(map[string]bool)
+	add := func(d Demand) {
+		if _, bound := s.Definitions[d.Name]; bound || seen[d.Name] {
+			return
+		}
+		seen[d.Name] = true
+		demands = append(demands, d)
+	}
+	for _, root := range s.Plan.Roots {
+		add(Demand{Name: root})
+	}
+	for ui, unit := range s.Plan.Units {
+		for _, r := range unit.Object.Relocations {
+			if !live[SectionRef{Unit: ui, Section: r.Section}] {
+				continue
+			}
+			sym := unit.Object.Symbols[r.Symbol]
+			if sym.Binding != object.Strong || sym.Defined() {
+				continue
+			}
+			add(Demand{Name: sym.Name, From: &Ref{Unit: ui, Symbol: r.Symbol}})
+		}
+	}
+	return demands
+}
+
+// closePruned drives extraction from live demands only. Each extraction adds a
+// whole member; liveness is then recomputed so the new member's sections are
+// judged individually and the search restarts with the updated closure.
+func (s *solver) closePruned(inputs []Input) error {
+	for {
+		live := s.liveness()
+		demands := s.activeDemands(live)
+		selected, found := s.selectFrom(inputs, demands)
+		if !found {
+			s.Plan.Live = live
+			return nil
+		}
+		if err := s.extractSelected(inputs, selected); err != nil {
+			return err
+		}
+	}
+}
+
+// liveMissing reports unresolved strong demands that are still reachable from
+// live sections after the pruned closure settles. Dead-section demands never
+// reach this list.
+func (s *solver) liveMissing() []Demand {
+	missing := s.activeDemands(s.Plan.Live)
+	sort.Slice(missing, func(i, j int) bool {
+		return missing[i].Name < missing[j].Name
+	})
+	return missing
 }
 
 func (p *Plan) ResolveRef(ref Ref) (Ref, bool, error) {

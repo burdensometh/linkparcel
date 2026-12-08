@@ -15,6 +15,7 @@ func recipe(_ context.Context, stdout, stderr io.Writer, args []string) error {
 	fs := flags("recipe", stderr)
 	out := fs.String("o", "", "output image path")
 	verifyPath := fs.String("verify", "", "audit an existing image instead of writing")
+	gcSections := fs.Bool("gc-sections", false, "enable section pruning (overrides the recipe option)")
 	if err := positional(fs, args, 1, 1, "linkparcel recipe (-o output.lpi | -verify existing.lpi) recipe.json"); err != nil {
 		return err
 	}
@@ -34,6 +35,9 @@ func recipe(_ context.Context, stdout, stderr io.Writer, args []string) error {
 	m, err := r.Materialize(os.DirFS(filepath.Dir(path)))
 	if err != nil {
 		return err
+	}
+	if *gcSections {
+		m.Options.Prune = true
 	}
 	if *verifyPath != "" {
 		i, err := linkparcel.ReadImage(*verifyPath)

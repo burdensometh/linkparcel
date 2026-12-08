@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "gc_sections": true,
+  "inputs": [
+    {"label": "main.lpo", "source": "main.s"},
+    {"label": "libearly.lpa", "members": [{"name": "bump.lpo", "source": "bump.s"}]},
+    {"label": "liblate.lpa", "members": [
+      {"name": "sum.lpo", "source": "sum.s"},
+      {"name": "unused.lpo", "source": "unused.s"}
+    ]}
+  ]
+}

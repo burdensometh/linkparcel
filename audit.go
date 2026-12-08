@@ -56,7 +56,9 @@ func Audit(i *image.Image, inputs []resolver.Input, options Options) (AuditRepor
 		return AuditReport{}, err
 	}
 	entry, roots := options.symbols()
-	p, err := resolver.Resolve(inputs, roots)
+	p, err := resolver.ResolveWithOptions(inputs, roots, resolver.ResolveOptions{
+		Prune: options.Pruning(),
+	})
 	if err != nil {
 		return AuditReport{}, fmt.Errorf("resolve audit inputs: %w", err)
 	}
@@ -85,6 +87,32 @@ func refEqual(a, b *resolver.Ref) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+// sectionLive mirrors layout.sectionLive for the audit's source walk.
+func (a *auditContext) sectionLive(unit, section int) bool {
+	if a.plan.Live == nil {
+		return true
+	}
+	return a.plan.Live[resolver.SectionRef{Unit: unit, Section: section}]
+}
+
+// liveGlobals returns the sorted global names whose winning definition sits in
+// a retained section, matching the exports layout.Build emits.
+func (a *auditContext) liveGlobals() []string {
+	all := a.plan.Globals()
+	if a.plan.Live == nil {
+		return all
+	}
+	live := make([]string, 0, len(all))
+	for _, name := range all {
+		ref := a.plan.Definitions[name]
+		sym := a.plan.Symbol(ref)
+		if a.plan.Live[resolver.SectionRef{Unit: ref.Unit, Section: sym.Section}] {
+			live = append(live, name)
+		}
+	}
+	return live
 }
 
 func (a *auditContext) checkOrigins() {
@@ -131,6 +159,9 @@ func (a *auditContext) checkOrder(o layout.Options) {
 		for u, unit := range a.plan.Units {
 			for s, source := range unit.Object.Sections {
 				if source.Kind != kind {
+					continue
+				}
+				if !a.sectionLive(u, s) {
 					continue
 				}
 				if first && defined {
@@ -199,10 +230,12 @@ func (a *auditContext) symbolAddress(ref resolver.Ref) (uint64, int, bool) {
 }
 
 func (a *auditContext) checkExports() {
-	if len(a.plan.Definitions) != len(a.image.Exports) {
-		a.report.add("exports", "image count differs from selected global definitions")
+	globals := a.liveGlobals()
+	if len(globals) != len(a.image.Exports) {
+		a.report.add("exports", "image count differs from retained global definitions (%d expected, %d found)",
+			len(globals), len(a.image.Exports))
 	}
-	for _, name := range a.plan.Globals() {
+	for _, name := range globals {
 		ref := a.plan.Definitions[name]
 		address, index, placed := a.symbolAddress(ref)
 		actual, present := a.image.Export(name)
@@ -220,9 +253,12 @@ func (a *auditContext) checkBytes() {
 		bySection := make([][]object.Relocation, len(u.Object.Sections))
 		for _, r := range u.Object.Relocations {
 			bySection[r.Section] = append(bySection[r.Section], r)
-			expectedCount++
 		}
 		for section, o := range u.Object.Sections {
+			if !a.sectionLive(ui, section) {
+				continue
+			}
+			expectedCount += len(bySection[section])
 			index, found := a.sections[layout.SectionRef{Unit: ui, Section: section}]
 			if found {
 				a.checkSection(ui, index, o, bySection[section])
@@ -230,7 +266,7 @@ func (a *auditContext) checkBytes() {
 		}
 	}
 	if expectedCount != len(a.image.Fixups) {
-		a.report.add("fixups", "expected %d source relocations, found %d", expectedCount, len(a.image.Fixups))
+		a.report.add("fixups", "expected %d source relocations in live sections, found %d", expectedCount, len(a.image.Fixups))
 	}
 }
 

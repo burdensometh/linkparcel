@@ -88,7 +88,11 @@ func Build(plan *resolver.Plan, options Options) (*Result, error) {
 		return nil, err
 	}
 	for _, name := range plan.Globals() {
-		address, err := a.address(plan, plan.Definitions[name])
+		ref := plan.Definitions[name]
+		if !exportLive(plan, ref) {
+			continue
+		}
+		address, err := a.address(plan, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -98,6 +102,26 @@ func Build(plan *resolver.Plan, options Options) (*Result, error) {
 		return nil, err
 	}
 	return a.Result, nil
+}
+
+// sectionLive reports whether a unit section is placed. A nil liveness mask
+// means pruning is disabled and every section is live.
+func sectionLive(plan *resolver.Plan, ref SectionRef) bool {
+	if plan.Live == nil {
+		return true
+	}
+	return plan.Live[resolver.SectionRef{Unit: ref.Unit, Section: ref.Section}]
+}
+
+// exportLive reports whether the winning definition of a global name lies in a
+// retained section. Exports rooted in pruned sections are omitted from the
+// image even though the symbol still participates in resolution.
+func exportLive(plan *resolver.Plan, ref resolver.Ref) bool {
+	if plan.Live == nil {
+		return true
+	}
+	sym := plan.Symbol(ref)
+	return plan.Live[resolver.SectionRef{Unit: ref.Unit, Section: sym.Section}]
 }
 
 func (a *assignment) place(plan *resolver.Plan, options Options) error {
@@ -116,6 +140,10 @@ func (a *assignment) place(plan *resolver.Plan, options Options) error {
 				if section.Kind != kind {
 					continue
 				}
+				ref := SectionRef{Unit: ui, Section: si}
+				if !sectionLive(plan, ref) {
+					continue
+				}
 				total += uint64(len(section.Data))
 				if total > options.MaxInitializedBytes {
 					return errors.New("initialized image byte limit exceeded")
@@ -124,7 +152,6 @@ func (a *assignment) place(plan *resolver.Plan, options Options) error {
 					a.End = start
 					first = false
 				}
-				ref := SectionRef{Unit: ui, Section: si}
 				if err := a.placeSection(ref, section, options.MaxSpan); err != nil {
 					return fmt.Errorf("%s:%s: %w", unit.Origin.Label, section.Name, err)
 				}

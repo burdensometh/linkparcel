@@ -28,6 +28,24 @@ type Options struct {
 	Entry   string
 	Require []string
 	Layout  layout.Options
+	// Prune enables optional section-level pruning. The entry symbol and
+	// every Require name are roots; reachability through relocations keeps
+	// their defining sections and the archive members their live strong
+	// demands need. Unreachable sections are omitted from the image together
+	// with their exports and relocations, and their missing symbols neither
+	// fail the link nor trigger archive extraction. When false the historical
+	// whole-unit link behavior is used.
+	Prune bool
+	// GCSections and PruneSections are accepted aliases for Prune, matching
+	// the conventional -gc-sections spelling and alternative option names.
+	GCSections    bool
+	PruneSections bool
+}
+
+// Pruning reports whether section-level pruning is enabled by any of the
+// equivalent option fields.
+func (options Options) Pruning() bool {
+	return options.Prune || options.GCSections || options.PruneSections
 }
 
 func (options Options) symbols() (string, []string) {
@@ -43,7 +61,9 @@ func (options Options) symbols() (string, []string) {
 
 func Link(inputs []resolver.Input, options Options) (*image.Image, error) {
 	entry, roots := options.symbols()
-	resolved, err := resolver.Resolve(inputs, roots)
+	resolved, err := resolver.ResolveWithOptions(inputs, roots, resolver.ResolveOptions{
+		Prune: options.Pruning(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("resolve: %w", err)
 	}

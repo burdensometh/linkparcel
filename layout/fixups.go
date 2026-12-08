@@ -83,6 +83,9 @@ func Put(dst []byte, kind object.RelocKind, encoded uint64) error {
 func (a *assignment) apply(plan *resolver.Plan) error {
 	for index, unit := range plan.Units {
 		for _, r := range unit.Object.Relocations {
+			if !sectionLive(plan, SectionRef{Unit: index, Section: r.Section}) {
+				continue
+			}
 			if len(a.Patches) >= MaxAppliedRelocations {
 				return fmt.Errorf("applied relocation limit exceeded")
 			}

@@ -31,7 +31,14 @@ type Recipe struct {
 	Span     string                 `json:"max_span,omitempty"`
 	MaxBytes string                 `json:"max_bytes,omitempty"`
 	Anchors  map[object.Kind]string `json:"anchors,omitempty"`
-	Inputs   []RecipeInput          `json:"inputs"`
+	// Prune enables section-level pruning for both recipe builds and
+	// recipe -verify audits. GCSections and PruneSections accept the same
+	// setting under alternative option spellings.
+	Prune         bool          `json:"prune,omitempty"`
+	GCSections    bool          `json:"gc_sections,omitempty"`
+	PruneSections bool          `json:"prune_sections,omitempty"`
+	GC            bool          `json:"gc,omitempty"`
+	Inputs        []RecipeInput `json:"inputs"`
 }
 
 type RecipeInput struct {
@@ -142,7 +149,13 @@ func validateRecipeFile(source, file string) error {
 }
 
 func (r Recipe) linkOptions() (Options, error) {
-	o := Options{Entry: r.Entry, Require: append([]string(nil), r.Require...)}
+	o := Options{
+		Entry:         r.Entry,
+		Require:       append([]string(nil), r.Require...),
+		Prune:         r.Prune || r.GCSections || r.PruneSections || r.GC,
+		GCSections:    r.GCSections,
+		PruneSections: r.PruneSections,
+	}
 	if r.Entry != "" {
 		if err := object.CheckName(r.Entry); err != nil {
 			return o, fmt.Errorf("invalid recipe entry: %w", err)
